@@ -67,12 +67,13 @@ from dolfinx.io import gmsh as gmshio
 
 # ---------------------------------------------------------------------
 
-Re = 0.011                         # Reference outer radius
-S = 0.001                          # Fixed surface length
-H = 0.001                          # Shell height
-t = 0.001                          # Shell thickness
+Re = 2                             # Reference outer radius
+S = 1                          # Fixed surface length
+H = 0.5                            # Shell height
+t = 0.25                           # Shell thickness
 
-mesh_size = 0.0001                  # Element size in the meridional plane
+mesh_size = 0.1                  # Element size in the meridional plane
+n_layers = 4                       # Number of layers through thickness
 degree_u = 2                     # Displacement polynomial degree
 degree_p = 1                     # Pressure polynomial degree
 
@@ -89,12 +90,8 @@ solution_xdmf = "Shell_Ogden.xdmf"
 results_csv = "Shell_Ogden_results.csv"
 plot_png = "Shell_Ogden_plots.png"
 
-# Gmsh physical tags
-
-LOWER_SURF_TAG = 11
-
 # ---------------------------------------------------------------------
-# Build a 2D structured quadrilateral mesh of the meridional rectangle
+# Build a 3D structured quadrilateral mesh of the meridional rectangle
 # ---------------------------------------------------------------------
 comm = MPI.COMM_WORLD
 model_rank = 0
@@ -107,13 +104,13 @@ if comm.rank == model_rank:
 
     # Create the shell profile
     # Z-axis is the cylinder axis
-
-    xs = np.linspace(0.0, Re, 20)
+    resolution = 20 # number of points in the polynomial profile
+    xs = np.linspace(0.0, Re, resolution)
     pts = []
 
     for x in xs:
-        z = H*(1 + 2*(x/Re)**3 - 3*(x/Re)**2)  # Bistable shell profile
-        pts.append(gmsh.model.occ.addPoint(float(x), 0.0, float(z)))
+        z1 = H*(1 + 2*(x/Re)**3 - 3*(x/Re)**2)  # Bistable shell lower profile
+        pts.append(gmsh.model.occ.addPoint(float(x), 0.0, float(z1)))
 
     # tangents to guarantee C1 continuity for revolving and adding fixed end
     tangents = [
@@ -121,162 +118,46 @@ if comm.rank == model_rank:
     1.0, 0.0, 0.0,
     ]   
 
-    curve = gmsh.model.occ.addSpline(pts, tag=-1, tangents=tangents)
-    pts.append(gmsh.model.occ.addPoint(float(Re+S), 0.0, 0.0))  # top point
-    l1 = gmsh.model.occ.addLine(pts[-2], pts[-1])
+    curve1 = gmsh.model.occ.addSpline(pts[0:resolution], tag=-1, tangents=tangents)
+    pts.append(gmsh.model.occ.addPoint(float(Re+S), 0.0, 0.0))
+    line1 = gmsh.model.occ.addLine(pts[-2], pts[-1])
 
-    surf = gmsh.model.occ.revolve([(1,curve),(1,l1)],0,0,0,0,0,1,2*np.pi)
+    lower_surface = gmsh.model.occ.revolve([(1, curve1),(1,line1)], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2*np.pi)
+    surfs = [(dim, tag) for (dim, tag) in lower_surface if dim == 2]
+    gmsh.model.occ.synchronize() # update gmsh model with the new geometry before using the geo kernel
+    
+    gmsh.option.setNumber("Mesh.MeshSizeMax", mesh_size)
+    gmsh.model.mesh.generate(2)
 
-    vol = gmsh.model.geo.extrudeBoundaryLayer([(2,surf[0][1])], numElements=[1], heights=[t])
-    gmsh.model.occ.synchronize()
-
- 
-
- 
-
- 
+    out = gmsh.model.geo.extrudeBoundaryLayer(surfs, numElements=[n_layers], heights = [-t])
+    vols = [tag for d, tag in out if d == 3]
+    gmsh.model.geo.synchronize() 
+    gmsh.model.mesh.generate(3)  
 
     # Physical groups.
 
-    gmsh.model.addPhysicalGroup(2, [surf], TUBE_AREA_TAG)
+    gmsh.model.addPhysicalGroup(2, [surfs[1][1]], tag=-1, name="fixed_surface")
+    gmsh.model.addPhysicalGroup(3, vols, name="shell_volume")
 
-    gmsh.model.setPhysicalName(2, TUBE_AREA_TAG, "tube_area")
 
- 
-
- 
-
- 
-
-    gmsh.model.addPhysicalGroup(1, [l4], INNER_EDGE_TAG)
-
-    gmsh.model.setPhysicalName(1, INNER_EDGE_TAG, "inner_edge")
-
- 
-
- 
-
- 
-
-    gmsh.model.addPhysicalGroup(1, [l2], OUTER_EDGE_TAG)
-
-    gmsh.model.setPhysicalName(1, OUTER_EDGE_TAG, "outer_edge")
-
- 
-
- 
-
- 
-
-    gmsh.model.addPhysicalGroup(1, [l1], BOTTOM_EDGE_TAG)
-
-    gmsh.model.setPhysicalName(1, BOTTOM_EDGE_TAG, "bottom_edge")
-
- 
-
- 
-
- 
-
-    gmsh.model.addPhysicalGroup(1, [l3], TOP_EDGE_TAG)
-
-    gmsh.model.setPhysicalName(1, TOP_EDGE_TAG, "top_edge")
-
- 
-
- 
-
- 
-
-    # Transfinite (structured) mesh for pure quadrilaterals.
-
-    n_R = max(2, int(round((Ro - Ri) / mesh_size)) + 1)
-
-    n_Y = max(2, int(round(L / mesh_size)) + 1)
-
- 
-
- 
-
- 
-
-    gmsh.model.mesh.setTransfiniteCurve(l1, n_R, "Progression", 1.0)
-
-    gmsh.model.mesh.setTransfiniteCurve(l3, n_R, "Progression", 1.0)
-
-    gmsh.model.mesh.setTransfiniteCurve(l2, n_Y, "Progression", 1.0)
-
-    gmsh.model.mesh.setTransfiniteCurve(l4, n_Y, "Progression", 1.0)
-
- 
-
- 
-
- 
-
-    gmsh.model.mesh.setTransfiniteSurface(surf, "Alternate")
-
-    gmsh.model.mesh.setRecombine(2, surf)
-
- 
-
- 
-
- 
-
-    # 2D mesh (quadrilaterals).
-
-    gmsh.model.mesh.generate(2)
-
- 
-
- 
-
- 
-
- 
+    gmsh.fltk.run()
+    raise SystemExit
 
 # Import mesh and physical tags into DOLFINx.
 
 mesh_data = gmshio.model_to_mesh(
-
     gmsh.model,
-
     comm,
-
     model_rank,
-
-    gdim=2,
-
+    gdim=3,
 )
 
- 
-
- 
-
- 
-
 domain = mesh_data.mesh
-
 cell_tags = mesh_data.cell_tags
-
 facet_tags = mesh_data.facet_tags
 
- 
-
- 
-
- 
-
 if comm.rank == model_rank:
-
     gmsh.finalize()
-
- 
-
- 
-
- 
 
 domain.name = "tube_meridional"
 
