@@ -1,0 +1,45 @@
+# --- Output delle simulazioni FEniCSx ---
+results/
+*.xdmf
+*.h5
+*.bp/
+*.pvd
+*.vtu
+*.pvtu
+*.vtk
+*.msh
+fem_radial_data.csv
+*_results.csv
+*_plots.png
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+venv/
+
+# --- Cache di compilazione JIT di FEniCSx (ffcx) ---
+.cache/
+*.so
+
+# --- Articoli (PDF protetti da copyright: non ridistribuirli nel repo) ---
+# Togli questa riga se il repository è privato e volete condividere i PDF.
+Papers/*.pdf
+
+# --- SolidWorks: file temporanei / di lock ---
+~$*
+*.SLDBAK
+*.sldbak
+
+# --- Editor / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+
+# --- Claude Code (impostazioni locali) ---
+.claude/settings.local.json

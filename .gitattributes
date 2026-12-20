@@ -1,0 +1,19 @@
+# Normalizza i file di testo a LF: gli script girano dentro WSL/Linux
+* text=auto eol=lf
+
+*.py    text eol=lf
+*.sh    text eol=lf
+*.yml   text eol=lf
+*.md    text eol=lf
+
+# File binari (niente diff / conversioni)
+*.SLDPRT binary
+*.SLDASM binary
+*.SLDDRW binary
+*.STEP   binary
+*.step   binary
+*.STL    binary
+*.stl    binary
+*.pdf    binary
+*.png    binary
+*.h5     binary

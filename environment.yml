@@ -1,0 +1,16 @@
+name: fenicsx
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - fenics-dolfinx=0.10
+  - petsc=*=real*        # build reale (non complessa), include MUMPS
+  - mpich
+  - pyvista
+  - python-gmsh
+  - matplotlib
+  - numpy
+  - scipy
+  - pandas
+  - h5py
+  - ipykernel
