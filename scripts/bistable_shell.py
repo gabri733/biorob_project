@@ -60,41 +60,61 @@ import basix.ufl
 from dolfinx import default_scalar_type, fem, io, mesh
 from dolfinx.fem.petsc import NonlinearProblem
 from dolfinx.io import gmsh as gmshio
+import argparse, json, ast
+from pathlib import Path
 
 # ---------------------------------------------------------------------
-
-# User parameters
-
+# Input parameters
 # ---------------------------------------------------------------------
 
-Re = 2                             # Reference outer radius
-S = 1                          # Fixed surface length
-H = 0.5                            # Shell height
-t = 0.25                           # Shell thickness
+def float_list(s):
+    """'[1.35e4, -3.41e4, 192]' -> [13500.0, -34100.0, 192.0]"""
+    try:
+        v = ast.literal_eval(s)
+        v = list(v) if isinstance(v, (list, tuple)) else [v]
+        return [float(x) for x in v]
+    except (ValueError, SyntaxError, TypeError):
+        raise argparse.ArgumentTypeError(f"lista non valida: {s!r} (es. \"[2.08, 1.5, -6.89]\")")
+    
+def parse_args():
+    p = argparse.ArgumentParser(description="Snap-through of a bistable shell (FEniCSx)")
+    g = p.add_argument_group("geometry")
+    g.add_argument("--Re", type=float, default=2.0, help="dome radius")
+    g.add_argument("--S", type=float, default=1.0, help="flange width")
+    g.add_argument("--H", type=float, default=0.5, help="dome height")
+    g.add_argument("--t", type=float, default=0.25, help="thickness")
+    g.add_argument("--alpha", type=float_list, default=[2.08, 1.50, -6.89, 14.7, 3.37], help="Ogden parameters alpha_i (list)")
+    g.add_argument("--mu", type=float_list, default=[1.35e4, 1.93e-2, -3.41e4, 1.2e-3, 1.92e2], help="Ogden parameters mu_i (list)")
+    g.add_argument("--geo-order", type=int, default=1, help="ordine degli elementi per la geometria")
+    m = p.add_argument_group("mesh e carico")
+    m.add_argument("--mesh-size", type=float, default=0.2, help="dimensione elementi nel piano")
+    m.add_argument("--n-layers", type=int, default=4, help="elementi nello spessore")
+    m.add_argument("--steps", type=int, default=30, help="incrementi di carico")
+    p.add_argument("--out", type=Path, default=None, help="cartella di output")
+    return p.parse_args()
 
-mesh_size = 0.1                  # Element size in the meridional plane
-n_layers = 4                       # Number of layers through thickness
-degree_u = 2                     # Displacement polynomial degree
-degree_p = 1                     # Pressure polynomial degree
+args = parse_args()
+Re, S, H, t, alpha, mu, geo_order = args.Re, args.S, args.H, args.t, args.alpha, args.mu, args.geo_order
+mesh_size, n_layers, num_load_steps = args.mesh_size, args.n_layers, args.steps
 
-# Ogden material parameters.
-
-# Material constants
-
-alpha = [2.08, 1.50, -6.89, 14.7, 3.37]
-mu = [1.35e4, 1.93e-2, -3.41e4, 1.2e-3, 1.92e2]
-
-num_load_steps = 30              # Number of load increments
-
-solution_xdmf = "Shell_Ogden.xdmf"
-results_csv = "Shell_Ogden_results.csv"
-plot_png = "Shell_Ogden_plots.png"
-
-# ---------------------------------------------------------------------
-# Build a 3D structured quadrilateral mesh of the meridional rectangle
-# ---------------------------------------------------------------------
 comm = MPI.COMM_WORLD
 model_rank = 0
+
+if args.out is None:
+    args.out = Path(f"results/Re{Re:g}_S{S:g}_H{H:g}_t{t:g}_h{mesh_size:g}_n{n_layers}")
+if comm.rank == 0:
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "params.json").write_text(json.dumps(
+        {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))
+comm.barrier()
+
+solution_xdmf = str(args.out / "Shell_Ogden.xdmf")
+results_csv = str(args.out / "Shell_Ogden_results.csv")
+plot_png = str(args.out / "Shell_Ogden_plots.png")
+
+# ---------------------------------------------------------------------
+# Build a 3D unstructured mesh of the bistable shell using Gmsh.
+# ---------------------------------------------------------------------
 
 if comm.rank == model_rank:
 
@@ -127,18 +147,18 @@ if comm.rank == model_rank:
     gmsh.model.occ.synchronize() # update gmsh model with the new geometry before using the geo kernel
     
     gmsh.option.setNumber("Mesh.MeshSizeMax", mesh_size)
+    gmsh.option.setNumber("Mesh.ElementOrder", geo_order)
     gmsh.model.mesh.generate(2)
 
     out = gmsh.model.geo.extrudeBoundaryLayer(surfs, numElements=[n_layers], heights = [-t])
     vols = [tag for d, tag in out if d == 3]
     gmsh.model.geo.synchronize() 
-    gmsh.model.mesh.generate(3)  
 
     # Physical groups.
-
     gmsh.model.addPhysicalGroup(2, [surfs[1][1]], tag=-1, name="fixed_surface")
     gmsh.model.addPhysicalGroup(3, vols, name="shell_volume")
 
+    gmsh.model.mesh.generate(3)  
 
     gmsh.fltk.run()
     raise SystemExit
@@ -159,48 +179,17 @@ facet_tags = mesh_data.facet_tags
 if comm.rank == model_rank:
     gmsh.finalize()
 
-domain.name = "tube_meridional"
-
- 
-
- 
-
- 
+domain.name = "shell_domain"
 
 if cell_tags is None or facet_tags is None:
-
     raise RuntimeError("Failed to import Gmsh physical tags.")
 
- 
-
- 
-
- 
-
- 
-
 # ---------------------------------------------------------------------
-
 # Mixed function space: (vector displacement in 2D, scalar pressure)
-
 # ---------------------------------------------------------------------
-
 gdim = 2  # (R, Y)
 
- 
-
- 
-
- 
-
 cell_name = domain.topology.cell_name()
-
- 
-
- 
-
- 
-
 # Displacement element: vector-valued Lagrange in 2D.
 
 element_u = basix.ufl.element(
