@@ -85,7 +85,7 @@ def parse_args():
     g.add_argument("--t", type=float, default=0.25, help="thickness")
     g.add_argument("--alpha", type=float_list, default=[2.08, 1.50, -6.89, 14.7, 3.37], help="Ogden parameters alpha_i (list)")
     g.add_argument("--mu", type=float_list, default=[1.35e4, 1.93e-2, -3.41e4, 1.2e-3, 1.92e2], help="Ogden parameters mu_i (list)")
-    g.add_argument("--geo-order", type=int, default=1, help="ordine degli elementi per la geometria")
+    g.add_argument("--geo-order", type=int, default=2, help="ordine degli elementi per la geometria")
     g.add_argument("--Ba", type=float_list, default=[0.0,0.0,0.0], help="Applied Constant Magnetic Field (Ba_x, Ba_y, Ba_z) in Tesla")
     g.add_argument("--Br", type=float_list, default=[0.0,0.0,0.0], help="Residual Magnetization (Br_x, Br_y, Br_z) in Tesla")
     m = p.add_argument_group("mesh e carico")
@@ -222,9 +222,7 @@ mixed_element = basix.ufl.mixed_element([element_u, element_p])
 
 W = fem.functionspace(domain, mixed_element)
 
-# Trial and test functions.
-
-w_trial = ufl.TrialFunction(W)
+# Test functions
 w_test = ufl.TestFunction(W)
 
 # Current solution and previous converged solution.
@@ -236,11 +234,6 @@ w_prev = fem.Function(W, name="state_prev")
 
 u_sol, p_sol = ufl.split(w)
 v_test, q_test = ufl.split(w_test)
-
-u_x = u_sol[0]
-u_y = u_sol[1]
-u_z = u_sol[2]
-
 # ---------------------------------------------------------------------
 # Finite-strain kinematics
 # ---------------------------------------------------------------------
@@ -304,11 +297,6 @@ dx_axis = ufl.Measure("dx", domain=domain, metadata={"quadrature_degree": 4})
 # Weak form: mechanical + pressure + incompressibility
 # ---------------------------------------------------------------------
 
-# Test function components.
-v_x = v_test[0]
-v_y = v_test[1]
-v_z = v_test[2]
-
 # Test function gradients.
 gradv_test = ufl.grad(v_test)
 
@@ -337,10 +325,11 @@ if comm.allreduce(len(fixed_facets), op=MPI.SUM) == 0:
 
 W_u = W.sub(0)  # 3D displacement subspace: it has W original numeration, so it needs to be collapsed
 V_u, _ = W_u.collapse() # Creates a new space with consistent numbering of dofs
-v_u = fem.Function(V_u) # Creates the coefficients array on the new space and initialize it at 0
+P_u, _ = W.sub(1).collapse() # Pressure space, will be used in postproc
+v_fixed = fem.Function(V_u) # Creates the coefficients array on the new space and initialize it at 0
 
-dofs_bottom = fem.locate_dofs_topological((W_u, V_u), facet_dim, fixed_facets) # Creates two arrays with shape [dofs, 1] connecting the dofs of the original subspace with the new collapsed subspace, restricted to the fixed facets
-bc_bottom = fem.dirichletbc(v_u,dofs_bottom, W_u)  # Assigns the value of v_u (default 0) to the dofs of the original subspace corresponding to the fixed facets
+dofs_bottom = fem.locate_dofs_topological((W_u, V_u), facet_dim, fixed_facets) # Creates two arrays with shape [dofs] connecting the dofs of the original subspace with the new collapsed subspace, restricted to the fixed facets
+bc_bottom = fem.dirichletbc(v_fixed,dofs_bottom, W_u)  # Assigns the value of v_fixed (default 0) to the dofs of the original subspace corresponding to the fixed facets
 bcs = [bc_bottom]
 # ---------------------------------------------------------------------
 # PETSc SNES options
@@ -374,482 +363,79 @@ problem = NonlinearProblem(
 # ---------------------------------------------------------------------
 
 # ---------------------------------------------------------------------
-# Ogden energy density and W/lambda^2
+# Output functions and XDMF file
 # ---------------------------------------------------------------------
-
-def Ogden_W(lambda_1, lambda_2, lambda_3, mu, alpha):
-
-    """
-    Incompressible Ogden strain energy density for combined
-    extension and inflation.
-    Parameters:
-        lambda_1: first principal stretch
-        lambda_2: second principal stretch
-        lambda_3: third principal stretch
-        mu: shear modulus
-        alpha: Ogden material parameter
-    Returns:
-        W: strain energy density
-    """
-    W_Ogden = 0
-
-    for ai, mi in zip(alpha, mu):
-        W_Ogden += (mi / ai) * (lambda_1**ai + lambda_2**ai + lambda_3**ai - 3)
-    
-    return W_Ogden
-
+# XDMF needs to have the same order for elements in the function space and the elements in the domain
+V_out = fem.functionspace(domain, ("Lagrange", geo_order, (gdim,)))
+Q_out = fem.functionspace(domain, ("Lagrange", geo_order))
+u_out = fem.Function(V_out, name="displacement")
+p_out = fem.Function(Q_out, name="pressure")
 # ---------------------------------------------------------------------
-# Output function spaces and XDMF file
-# ---------------------------------------------------------------------
-element_u_out = basix.ufl.element(
-
-    "Lagrange",
-
-    cell_name,
-
-    1,
-
-    shape=(gdim,),
-
-)
-
-W_u_out = fem.functionspace(domain, element_u_out)
-
- 
-
- 
-
- 
-
-element_p_out = basix.ufl.element(
-
-    "Lagrange",
-
-    cell_name,
-
-    1,
-
-)
-
-W_p_out = fem.functionspace(domain, element_p_out)
-
- 
-
- 
-
- 
-
-u_out = fem.Function(W_u_out, name="displacement")
-
-p_out = fem.Function(W_p_out, name="pressure")
-
- 
-
- 
-
- 
-
-# ---------------------------------------------------------------------
-
 # Full 3D Green-Lagrange strain tensor E = 0.5*(C - I)
-
-# Store as 6-component vector in (R, Theta, Y) basis:
-
-# (E_RR, E_ThetaTheta, E_YY, E_RY, E_RTheta, E_ThetaY)
-
-# For axisymmetry: E_RTheta = E_ThetaY = 0
-
 # ---------------------------------------------------------------------
 
-element_E6 = basix.ufl.element(
-
-    "Lagrange",
-
+element_tensor = basix.ufl.element(
+    "DG",
     cell_name,
-
-    1,
-
-    shape=(6,),
-
+    0,
+    shape=(3,3),
 )
 
-W_E6 = fem.functionspace(domain, element_E6)
-
-E_out = fem.Function(W_E6, name="green_lagrange_strain_3D")
-
- 
-
- 
-
- 
+W_tensor = fem.functionspace(domain, element_tensor)
+E_out = fem.Function(W_tensor, name="green_lagrange_strain_3D")
 
 # Full 3D Green-Lagrange strain
-
 I3 = ufl.Identity(3)
-
 E_3D = 0.5 * (C - I3)
-
- 
-
- 
-
- 
-
-# Extract components in (R, Theta, Y) order
-
-E_RR = E_3D[0, 0]
-
-E_ThetaTheta = E_3D[1, 1]  # Tangential/hoop strain
-
-E_YY = E_3D[2, 2]          # Axial strain
-
-E_RY = E_3D[0, 2]
-
-E_RTheta = E_3D[0, 1]  # = 0 for axisymmetry
-
-E_ThetaY = E_3D[1, 2]  # = 0 for axisymmetry
-
- 
-
- 
-
- 
-
-E_vec_6 = ufl.as_vector([E_RR, E_ThetaTheta, E_YY, E_RY, E_RTheta, E_ThetaY])
-
-E_expr_6 = fem.Expression(E_vec_6, W_E6.element.interpolation_points)
-
+E_expr = fem.Expression(E_3D, W_tensor.element.interpolation_points)
 
 # ---------------------------------------------------------------------
-
 # Cauchy stress tensor (full, including pressure) - full 3D
-
-# Store as 6-component vector: (sigma_RR, sigma_ThetaTheta, sigma_YY, sigma_RY, sigma_RTheta, sigma_ThetaY)
-
-# sigma = (1/J) * P * F^T = sigma_dev - p*I
-
+# sigma = (1/J) * P * F^T 
 # ---------------------------------------------------------------------
 
-element_sigma6 = basix.ufl.element(
-
-    "Lagrange",
-
-    cell_name,
-
-    1,
-
-    shape=(6,),
-
-)
-
-W_sigma6 = fem.functionspace(domain, element_sigma6)
-
-sigma_out = fem.Function(W_sigma6, name="cauchy_stress_3D")
-
- 
-
- 
-
- 
-
-# Full Cauchy stress: sigma = sigma_dev - p*I
-
-sigma_3D = sigma_dev + p_sol * I3
-
- 
-
- 
-
- 
-
-sigma_RR = sigma_3D[0, 0]
-
-sigma_ThetaTheta = sigma_3D[1, 1]  # Tangential/hoop Cauchy stress
-
-sigma_YY = sigma_3D[2, 2]          # Axial Cauchy stress
-
-sigma_RY = sigma_3D[0, 2]
-
-sigma_RTheta = sigma_3D[0, 1]  # = 0 for axisymmetry
-
-sigma_ThetaY = sigma_3D[1, 2]  # = 0 for axisymmetry
-
- 
-
- 
-
- 
-
-sigma_vec_6 = ufl.as_vector([sigma_RR, sigma_ThetaTheta, sigma_YY, sigma_RY, sigma_RTheta, sigma_ThetaY])
-
-sigma_expr_6 = fem.Expression(sigma_vec_6, W_sigma6.element.interpolation_points)
-
- 
-
- 
-
- 
-
- 
+sigma_out = fem.Function(W_tensor, name="cauchy_stress_3D")
+# Full Cauchy stress
+sigma_3D = 1/J * (P_const + P_incomp + P_mag) * F.T
+sigma_expr = fem.Expression(sigma_3D, W_tensor.element.interpolation_points)
 
 # ---------------------------------------------------------------------
-
 # Strain energy density (scalar)
-
 # ---------------------------------------------------------------------
 
-element_psi = basix.ufl.element(
-
-    "Lagrange",
-
+element_phi = basix.ufl.element(
+    "DG",
     cell_name,
-
-    1,
-
+    0,
 )
-
-W_psi = fem.functionspace(domain, element_psi)
-
-psi_out = fem.Function(W_psi, name="strain_energy_density")
-
- 
-
- 
-
- 
-
-psi_expr = fem.Expression(psi_Gent, W_psi.element.interpolation_points)
-
- 
-
- 
-
- 
-
- 
+W_phi = fem.functionspace(domain, element_phi)
+phi_out = fem.Function(W_phi, name="strain_energy_density")
+phi_expr = fem.Expression(W_Ogden, W_phi.element.interpolation_points)
 
 # ---------------------------------------------------------------------
-
-# Right stretch tensor U = sqrt(C) - full 3D
-
-# Store as 6-component vector: (U_RR, U_ThetaTheta, U_YY, U_RY, U_RTheta, U_ThetaY)
-
-# ---------------------------------------------------------------------
-
-element_U6 = basix.ufl.element(
-
-    "Lagrange",
-
-    cell_name,
-
-    1,
-
-    shape=(6,),
-
-)
-
-W_U6 = fem.functionspace(domain, element_U6)
-
-U_out = fem.Function(W_U6, name="right_stretch_tensor_3D")
-
- 
-
- 
-
- 
-
-# For the axisymmetric case, C has the structure:
-
-# C = [[C_RR, 0, C_RY],
-
-#      [0, C_ThetaTheta, 0],
-
-#      [C_YR, 0, C_YY]]
-
-# where C_ThetaTheta = lambda_theta^2
-
- 
-
- 
-
- 
-
-# The square root U also has the same structure due to symmetry:
-
-# U = [[U_RR, 0, U_RY],
-
-#      [0, U_ThetaTheta, 0],
-
-#      [U_YR, 0, U_YY]]
-
- 
-
- 
-
- 
-
-# For the Theta component: U_ThetaTheta = sqrt(C_ThetaTheta) = lambda_theta
-
-U_ThetaTheta = lambda_theta
-
- 
-
- 
-
- 
-
-# For the R-Y block, compute U_2D = sqrt(C_2D) analytically
-
-C_2D = ufl.as_matrix([
-
-    [C[0, 0], C[0, 2]],
-
-    [C[2, 0], C[2, 2]]
-
-])
-
- 
-
- 
-
- 
-
-det_C_2D = C_2D[0, 0] * C_2D[1, 1] - C_2D[0, 1] * C_2D[1, 0]
-
-tr_C_2D = C_2D[0, 0] + C_2D[1, 1]
-
- 
-
- 
-
- 
-
-sqrt_det_C_2D = ufl.sqrt(det_C_2D)
-
-sqrt_tr_plus_2sqrt_det = ufl.sqrt(tr_C_2D + 2.0 * sqrt_det_C_2D)
-
- 
-
- 
-
- 
-
-U_RR = (C_2D[0, 0] + sqrt_det_C_2D) / sqrt_tr_plus_2sqrt_det
-
-U_YY = (C_2D[1, 1] + sqrt_det_C_2D) / sqrt_tr_plus_2sqrt_det
-
-U_RY = C_2D[0, 1] / sqrt_tr_plus_2sqrt_det
-
-U_YR = U_RY  # symmetry
-
- 
-
- 
-
- 
-
-U_vec_6 = ufl.as_vector([U_RR, U_ThetaTheta, U_YY, U_RY, 0.0, 0.0])
-
-U_expr_6 = fem.Expression(U_vec_6, W_U6.element.interpolation_points)
-
- 
-
- 
-
- 
-
- 
-
-# ---------------------------------------------------------------------
-
 # Principal stretches for verification
-
-# Store as 3-component vector: (lambda_R, lambda_Theta, lambda_Y)
-
+# Store as 3-component vector: (lambda_1, lambda_2, lambda_3)
 # ---------------------------------------------------------------------
 
 element_lambda = basix.ufl.element(
-
-    "Lagrange",
-
+    "DG",
     cell_name,
-
-    1,
-
+    0,
     shape=(3,),
-
 )
 
 W_lambda = fem.functionspace(domain, element_lambda)
-
 lambda_out = fem.Function(W_lambda, name="principal_stretches")
 
- 
-
- 
-
- 
-
-# For the axisymmetric deformation:
-
-# lambda_Theta = r/R (circumferential stretch)
-
-# The R-Y block requires eigenvalue decomposition of U_2D
-
-# Approximate: lambda_R ≈ U_RR, lambda_Y ≈ U_YY (diagonal dominance)
-
-# For exact values, use eigenvalue solver (not available in UFL)
-
- 
-
- 
-
- 
-
-# Use the diagonal components as approximations
-
-lambda_Theta = lambda_theta
-
-lambda_R_approx = U_RR
-
-lambda_Y_approx = U_YY
-
- 
-
- 
-
- 
-
-lambda_vec = ufl.as_vector([lambda_R_approx, lambda_Theta, lambda_Y_approx])
-
+lambda_vec = ufl.as_vector([lambda_1, lambda_2, lambda_3])
 lambda_expr = fem.Expression(lambda_vec, W_lambda.element.interpolation_points)
 
- 
-
- 
-
- 
-
- 
-
 # Open XDMF file once.
-
 xdmf_file = io.XDMFFile(comm, solution_xdmf, "w")
-
 xdmf_file.write_mesh(domain)
 
- 
-
- 
-
- 
-
- 
-
 # ---------------------------------------------------------------------
-
 # Combined extension and inflation loading
-
 # ---------------------------------------------------------------------
 
 lambda_z_values = np.linspace(1.0, lambda_z_final, num_load_steps)
@@ -1183,399 +769,3 @@ xdmf_file.close()
  
 
  
-
- 
-
-# ---------------------------------------------------------------------
-
-# CSV and plots
-
-# ---------------------------------------------------------------------
-
-if comm.rank == 0:
-
-    history_arr = np.asarray(history)
-
-    lambda_hist = history_arr[:, 0]
-
-    p_hist = history_arr[:, 1]
-
-    r_inner_hist = history_arr[:, 2]
-
-    J_hist = history_arr[:, 3]
-
- 
-
- 
-
- 
-
-    np.savetxt(
-
-        results_csv,
-
-        history_arr,
-
-        delimiter=",",
-
-        header=(
-
-            "axial_stretch,"
-
-            "internal_pressure,"
-
-            "mean_inner_radius,"
-
-            "mean_J_inner,"
-
-            "snes_iterations"
-
-        ),
-
-        comments="",
-
-    )
-
- 
-
- 
-
- 
-
-    # -------------------------
-
-    # Plot 1: p vs r_inner
-
-    # -------------------------
-
-    fig1, ax1 = plt.subplots(figsize=(7.0, 5.0))
-
- 
-
- 
-
- 
-
-    ax1.plot(
-
-        r_inner_hist,
-
-        p_hist,
-
-        "o-",
-
-        linewidth=1.5,
-
-        markersize=4.0,
-
-        label="Axisymmetric tube (Gent)",
-
-    )
-
- 
-
- 
-
- 
-
-    ax1.set_xlabel("Mean inner radius $\\langle r_i \\rangle$")
-
-    ax1.set_ylabel("Internal pressure $p$")
-
-    ax1.set_title("Pressure vs inner radius (Gent)")
-
-    ax1.grid(True, alpha=0.3)
-
-    ax1.legend()
-
-    fig1.tight_layout()
-
- 
-
- 
-
- 
-
-    # -------------------------
-
-    # Plot 2: W/lambda^2 vs lambda
-
-    # -------------------------
-
-    # Use the circumferential stretch at the inner surface as lambda.
-
-    lambda_inner = r_inner_hist / Ri
-
- 
-
- 
-
- 
-
-    W_vals = np.array(
-
-        [gent_W(lam, lamz, mu_val, Jm_val) for lam, lamz in zip(lambda_inner, lambda_z_values)]
-
-    )
-
-    W_over_lambda2 = W_vals / (lambda_inner**2)
-
- 
-
- 
-
- 
-
-    fig2, ax2 = plt.subplots(figsize=(7.0, 5.0))
-
- 
-
- 
-
- 
-
-    ax2.plot(
-
-        lambda_inner,
-
-        W_over_lambda2,
-
-        "s-",
-
-        linewidth=1.5,
-
-        markersize=4.0,
-
-        color="tab:green",
-
-        label=r"$W/\lambda^2$ (inner surface, Gent)",
-
-    )
-
- 
-
- 
-
- 
-
-    ax2.set_xlabel(r"Circumferential stretch $\lambda = r_i/R_i$")
-
-    ax2.set_ylabel(r"$W(\lambda)/\lambda^2$")
-
-    ax2.set_title(r"Gent: $W/\lambda^2$ vs $\lambda$")
-
-    ax2.grid(True, alpha=0.3)
-
-    ax2.legend()
-
-    fig2.tight_layout()
-
- 
-
- 
-
- 
-
-    # Save both plots in one file.
-
-    fig_all, axs_all = plt.subplots(1, 2, figsize=(14.0, 5.0))
-
- 
-
- 
-
- 
-
-    ax_p_r = axs_all[0]
-
-    ax_p_r.plot(
-
-        r_inner_hist,
-
-        p_hist,
-
-        "o-",
-
-        linewidth=1.5,
-
-        markersize=4.0,
-
-        label="Axisymmetric tube (Gent)",
-
-    )
-
-    ax_p_r.set_xlabel("Mean inner radius $\\langle r_i \\rangle$")
-
-    ax_p_r.set_ylabel("Internal pressure $p$")
-
-    ax_p_r.set_title("Pressure vs inner radius")
-
-    ax_p_r.grid(True, alpha=0.3)
-
-    ax_p_r.legend()
-
- 
-
- 
-
- 
-
-    ax_W = axs_all[1]
-
-    ax_W.plot(
-
-        lambda_inner,
-
-        W_over_lambda2,
-
-        "s-",
-
-        linewidth=1.5,
-
-        markersize=4.0,
-
-        color="tab:green",
-
-        label=r"$W/\lambda^2$ (Gent)",
-
-    )
-
-    ax_W.set_xlabel(r"Circumferential stretch $\lambda = r_i/R_i$")
-
-    ax_W.set_ylabel(r"$W(\lambda)/\lambda^2$")
-
-    ax_W.set_title(r"$W/\lambda^2$ vs $\lambda$")
-
-    ax_W.grid(True, alpha=0.3)
-
-    ax_W.legend()
-
- 
-
-    fig_all.tight_layout()
-
-    fig_all.savefig(plot_png, dpi=200)
-
-    plt.close(fig_all)
-
- 
-
- 
-
-    # ---------------------------------------------------------------------
-
-    # Extract Radial Data for Comparison Script
-
-    # ---------------------------------------------------------------------
-
-    from dolfinx import geometry
-
- 
-
-    print("Extracting final radial data along the mid-plane, my g...")
-
- 
-
-    n_pts_probe = 200
-
-    R_vals = np.linspace(Ri, Ro, n_pts_probe)
-
-    points = np.zeros((3, n_pts_probe))
-
-    points[0] = R_vals
-
-    points[1] = L / 2.0  # Y coordinate
-
-    points = points.T
-
- 
-
-    bb_tree = geometry.bb_tree(domain, domain.topology.dim)
-
-    cell_candidates = geometry.compute_collisions_points(bb_tree, points)
-
-    colliding_cells = geometry.compute_colliding_cells(domain, cell_candidates, points)
-
- 
-
-    valid_points, cells = [], []
-
-    for i, point in enumerate(points):
-
-        if len(colliding_cells.links(i)) > 0:
-
-            valid_points.append(point)
-
-            cells.append(colliding_cells.links(i)[0])
-
-            
-
-    valid_points = np.array(valid_points, dtype=np.float64)
-
- 
-
-    # Rip the values straight from the active memory interpolations, my g
-
-    u_eval = u_out.eval(valid_points, cells)
-
-    E_eval = E_out.eval(valid_points, cells)
-
-    sigma_eval = sigma_out.eval(valid_points, cells)
-
- 
-
-    # Sort them from inner to outer radius, my g
-
-    sort_idx = np.argsort(valid_points[:, 0])
-
- 
-
-    # Stack the arrays and save to CSV, my g
-
-    export_data = np.column_stack((
-
-        valid_points[sort_idx, 0],
-
-        u_eval[sort_idx, 0],
-
-        E_eval[sort_idx, 0],
-
-        E_eval[sort_idx, 1],
-
-        sigma_eval[sort_idx, 0],
-
-        sigma_eval[sort_idx, 1],
-
-        sigma_eval[sort_idx, 2]
-
-    ))
-
- 
-
-    np.savetxt(
-
-        "fem_radial_data.csv",
-
-        export_data,
-
-        delimiter=",",
-
-        header="R,u_R,E_RR,E_ThetaTheta,sigma_RR,sigma_ThetaTheta,sigma_YY",
-
-        comments=""
-
-    )
-
-    print("Radial data saved to fem_radial_data.csv, my g!")
-
- 
-
- 
-
-    print("\nSimulation completed successfully.")
-
-    print(f"XDMF output (all load steps): {solution_xdmf}")
-
-    print(f"CSV results: {results_csv}")
-
-    print(f"Combined plots: {plot_png}")
