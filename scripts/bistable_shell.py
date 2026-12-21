@@ -54,6 +54,7 @@ Outputs:
 from mpi4py import MPI
 import gmsh
 import numpy as np
+from numpy import linalg as LA
 import ufl
 import matplotlib.pyplot as plt
 import basix.ufl
@@ -89,13 +90,17 @@ def parse_args():
     m = p.add_argument_group("mesh e carico")
     m.add_argument("--mesh-size", type=float, default=0.2, help="dimensione elementi nel piano")
     m.add_argument("--n-layers", type=int, default=4, help="elementi nello spessore")
-    m.add_argument("--steps", type=int, default=30, help="incrementi di carico")
     p.add_argument("--out", type=Path, default=None, help="cartella di output")
+    f = p.add_argument_group("simulazione")
+    f.add_argument("--steps", type=int, default=30, help="incrementi di carico")
+    f.add_argument("--u-order", type=int, default=2, help="ordine elementi spostamenti")
+    f.add_argument("--p-order", type=int, default=1, help="ordine elementi pressione")
     return p.parse_args()
 
 args = parse_args()
 Re, S, H, t, alpha, mu, geo_order = args.Re, args.S, args.H, args.t, args.alpha, args.mu, args.geo_order
-mesh_size, n_layers, num_load_steps = args.mesh_size, args.n_layers, args.steps
+mesh_size, n_layers  = args.mesh_size, args.n_layers
+num_load_steps, degree_u, degree_p = args.steps, args.u_order, args.p_order
 
 comm = MPI.COMM_WORLD
 model_rank = 0
@@ -187,329 +192,121 @@ if cell_tags is None or facet_tags is None:
 # ---------------------------------------------------------------------
 # Mixed function space: (vector displacement in 2D, scalar pressure)
 # ---------------------------------------------------------------------
-gdim = 2  # (R, Y)
+gdim = 3  # (x,y,z)
 
 cell_name = domain.topology.cell_name()
+
 # Displacement element: vector-valued Lagrange in 2D.
-
 element_u = basix.ufl.element(
-
     "Lagrange",
-
     cell_name,
-
     degree_u,
-
     shape=(gdim,),
-
 )
-
- 
-
- 
-
- 
-
 # Pressure element: scalar Lagrange.
-
 element_p = basix.ufl.element(
-
     "Lagrange",
-
     cell_name,
-
     degree_p,
-
 )
-
- 
-
- 
-
- 
 
 # Mixed element.
-
 mixed_element = basix.ufl.mixed_element([element_u, element_p])
-
- 
-
- 
-
- 
 
 # Mixed function space.
 
 W = fem.functionspace(domain, mixed_element)
 
- 
-
- 
-
- 
-
 # Trial and test functions.
 
 w_trial = ufl.TrialFunction(W)
-
 w_test = ufl.TestFunction(W)
-
- 
-
- 
-
- 
 
 # Current solution and previous converged solution.
 
 w = fem.Function(W, name="state")
-
 w_prev = fem.Function(W, name="state_prev")
 
- 
-
- 
-
- 
-
-# Split into displacement (2D vector) and pressure.
+# Split into displacement (3D vector) and pressure.
 
 u_sol, p_sol = ufl.split(w)
-
 v_test, q_test = ufl.split(w_test)
 
- 
-
- 
-
- 
-
-u_R = u_sol[0]
-
-u_Y = u_sol[1]
-
- 
-
- 
-
- 
-
- 
+u_x = u_sol[0]
+u_y = u_sol[1]
+u_z = u_sol[2]
 
 # ---------------------------------------------------------------------
-
-# Axisymmetric finite-strain kinematics
-
+# Finite-strain kinematics
 # ---------------------------------------------------------------------
-
 X = ufl.SpatialCoordinate(domain)
 
-R_ref = X[0]  # R
-
-Y_ref = X[1]  # Y (cylinder axis)
-
- 
-
- 
-
- 
+x_ref = X[0]  # X
+y_ref = X[1]  # Y
+z_ref = X[2]  # Z
 
 # Current coordinates:
 
-r_curr = R_ref + u_R
+x_curr = x_ref + u_x
+y_curr = y_ref + u_y
+z_curr = z_ref + u_z
 
-y_curr = Y_ref + u_Y
-
- 
-
- 
-
- 
-
-# Displacement gradient in 2D.
+# Displacement gradient in 3D.
 
 gradu = ufl.grad(u_sol)
 
- 
-
- 
-
- 
-
-duR_dR = gradu[0, 0]
-
-duR_dY = gradu[0, 1]
-
-duY_dR = gradu[1, 0]
-
-duY_dY = gradu[1, 1]
-
- 
-
- 
-
- 
-
-# In-plane part of F (R–Y block):
-
-F_RR = 1.0 + duR_dR
-
-F_RY = duR_dY
-
-F_YR = duY_dR
-
-F_YY = 1.0 + duY_dY
-
- 
-
- 
-
- 
-
-# Circumferential stretch:
-
-lambda_theta = r_curr / R_ref
-
- 
-
- 
-
- 
+F = ufl.variable(gradu + ufl.Identity(gdim))  # Deformation gradient
 
 # Full 3D determinant for incompressibility:
 
-J = (F_RR * F_YY - F_RY * F_YR) * lambda_theta
-
- 
-
- 
-
- 
-
-# Build 3x3 F in the basis (R, Theta, Y).
-
-F_axis = ufl.as_matrix(
-
-    [
-
-        [F_RR, 0.0, F_RY],
-
-        [0.0, lambda_theta, 0.0],
-
-        [F_YR, 0.0, F_YY],
-
-    ]
-
-)
-
- 
-
- 
-
- 
+J = ufl.det(F) 
 
 # Right Cauchy-Green tensor and invariants.
 
-C = F_axis.T * F_axis
+C = F.T * F
 
-I1 = ufl.tr(C)
+# eigenvalues calculation (3x3 symmetric matrix) for principal stretches
 
-I2 = 0.5 * (I1**2 - ufl.tr(C * C))
+eps, delta = 1e-12, 1e-9
+c1 = ufl.tr(C)
+c2 = 0.5 * (c1**2 - ufl.tr(C * C))
+c3 = ufl.det(C)
 
- 
+P_c = c2 - c1**2 / 3
+Q_c = (-2*c1**3 + 9*c1*c2 - 27*c3) / 27
 
- 
+def clamp(x, a, b):
+    return ufl.max_value(ufl.min_value(x, b), a)
 
- 
+m = ufl.sqrt(ufl.max_value(-P_c / 3, 0.0) + eps)
+phi = ufl.acos(clamp(-Q_c / (2 * m**3), -1.0 + delta, 1.0 - delta))
+
+lambda_1 = ufl.sqrt(c1/3 + 2*m*ufl.cos(phi/3))
+lambda_2 = ufl.sqrt(c1/3 + 2*m*ufl.cos((phi - 2*ufl.pi)/3))
+lambda_3 = ufl.sqrt(c1/3 + 2*m*ufl.cos((phi - 4*ufl.pi)/3))
 
 # Inverse transpose of F (needed for pressure term).
 
-F_inv_T = ufl.inv(F_axis).T
+F_inv_T = ufl.inv(F).T
 
+# Ogden strain energy density:
+# W = sum_{i=1}^N (mu_i / alpha_i) * (lambda_1^(alpha_i) + lambda_2^(alpha_i) + lambda_3^(alpha_i) - 3)
+
+W_Ogden = 0
+
+for ai, mi in zip(alpha, mu):
+    W_Ogden += (mi / ai) * (lambda_1**ai + lambda_2**ai + lambda_3**ai - 3)
  
+# First Piola-Kirchhoff stress for Ogden model:
+# P = dW/dF 
 
- 
+P_dev = ufl.diff(W_Ogden, F)
 
- 
-
-# Gent material parameters.
-
-mu = fem.Constant(domain, default_scalar_type(mu_val))
-
-Jm = fem.Constant(domain, default_scalar_type(Jm_val))
-
- 
-
- 
-
- 
-
-# Gent strain energy density:
-
-# W = -mu * Jm / 2 * ln(1 - (I1 - 3) / Jm)
-
-# Note: I1 must satisfy I1 < Jm + 3 for the logarithm to be defined
-
-psi_Gent = -mu * Jm / 2.0 * ufl.ln(1.0 - (I1 - 3.0) / Jm)
-
- 
-
- 
-
- 
-
-# First Piola-Kirchhoff stress (deviatoric part) for Gent model:
-
-# P = dW/dF = -mu * Jm / 2 * d/dF[ln(1 - (I1 - 3)/Jm)]
-
-# d/dF[ln(1 - (I1 - 3)/Jm)] = 1/(1 - (I1-3)/Jm) * (-1/Jm) * dI1/dF
-
-# dI1/dF = 2F (since I1 = tr(F^T F))
-
-# P_dev = mu / (1 - (I1 - 3)/Jm) * F
-
-denom_Gent = 1.0 - (I1 - 3.0) / Jm
-
-P_dev = mu / denom_Gent * F_axis
-
- 
-
- 
-
- 
-
-# Cauchy stress (deviatoric part) for output
-
-# sigma_dev = (1/J) * P_dev * F^T
-
-# For incompressible material, full Cauchy stress: sigma = sigma_dev - p*I
-
-sigma_dev = (1.0 / J) * (P_dev * F_axis.T)
-
- 
-
- 
-
- 
-
-# Measures (without axisymmetric weight).
-
-dx_axis = ufl.Measure("dx", domain=domain)
-
-ds_axis = ufl.Measure("ds", domain=domain, subdomain_data=facet_tags)
-
- 
-
- 
-
- 
-
- 
+# Measure (quadrature degree indicates the order of quadrature points per element for integration).
+dx_axis = ufl.Measure("dx", domain=domain, metadata={"quadrature_degree": 4})
 
 # ---------------------------------------------------------------------
-
 # Weak form: mechanical + pressure + incompressibility + internal pressure
-
 # ---------------------------------------------------------------------
 
 # Test function components.
