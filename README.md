@@ -6,7 +6,7 @@ Simulazioni FEM (FEniCSx / DOLFINx 0.10 + PETSc) per il progetto di Biorobotica.
 CAD/        modelli SolidWorks (.SLDPRT) ed export STEP
 Papers/     bibliografia (i PDF restano in locale, vedi Papers/README.md)
 scripts/    script di simulazione FEniCSx
-results/    output delle simulazioni (generato, ignorato da git)
+results/    tabelle e report degli sweep (vedi results/README.md); le simulazioni complete sono ignorate da git
 environment.yml   ambiente conda con FEniCSx, PETSc (MUMPS), gmsh, ...
 run.sh      lancia uno script nell'ambiente giusto, salvando l'output in results/
 ```

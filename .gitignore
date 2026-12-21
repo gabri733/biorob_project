@@ -1,5 +1,12 @@
 # --- Output delle simulazioni FEniCSx ---
-results/
+# results/ resta locale, tranne tabelle e report degli sweep (le cartelle delle singole simulazioni sono troppo pesanti)
+results/*
+!results/README.md
+!results/sweep/
+!results/field_sweep/
+!results/direction_scan/
+results/field_sweep/*/runs/
+results/direction_scan/*/
 *.xdmf
 *.h5
 *.bp/
