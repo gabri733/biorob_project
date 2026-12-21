@@ -54,7 +54,6 @@ Outputs:
 from mpi4py import MPI
 import gmsh
 import numpy as np
-from numpy import linalg as LA
 import ufl
 import matplotlib.pyplot as plt
 import basix.ufl
@@ -87,6 +86,8 @@ def parse_args():
     g.add_argument("--alpha", type=float_list, default=[2.08, 1.50, -6.89, 14.7, 3.37], help="Ogden parameters alpha_i (list)")
     g.add_argument("--mu", type=float_list, default=[1.35e4, 1.93e-2, -3.41e4, 1.2e-3, 1.92e2], help="Ogden parameters mu_i (list)")
     g.add_argument("--geo-order", type=int, default=1, help="ordine degli elementi per la geometria")
+    g.add_argument("--Ba", type=float_list, default=[0.0,0.0,0.0], help="Applied Constant Magnetic Field (Ba_x, Ba_y, Ba_z) in Tesla")
+    g.add_argument("--Br", type=float_list, default=[0.0,0.0,0.0], help="Residual Magnetization (Br_x, Br_y, Br_z) in Tesla")
     m = p.add_argument_group("mesh e carico")
     m.add_argument("--mesh-size", type=float, default=0.2, help="dimensione elementi nel piano")
     m.add_argument("--n-layers", type=int, default=4, help="elementi nello spessore")
@@ -98,9 +99,13 @@ def parse_args():
     return p.parse_args()
 
 args = parse_args()
-Re, S, H, t, alpha, mu, geo_order = args.Re, args.S, args.H, args.t, args.alpha, args.mu, args.geo_order
+# Model Params
+Re, S, H, t, alpha, mu, geo_order, Ba, Br = args.Re, args.S, args.H, args.t, args.alpha, args.mu, args.geo_order, args.Ba, args.Br
+# Mesh and Solver Params
 mesh_size, n_layers  = args.mesh_size, args.n_layers
 num_load_steps, degree_u, degree_p = args.steps, args.u_order, args.p_order
+
+mu_0 = 4*np.pi*1e-7  # vacuum permeability
 
 comm = MPI.COMM_WORLD
 model_rank = 0
@@ -165,8 +170,8 @@ if comm.rank == model_rank:
 
     gmsh.model.mesh.generate(3)  
 
-    gmsh.fltk.run()
-    raise SystemExit
+    # gmsh.fltk.run()  used to check the mesh visually, but it blocks the execution of the script until the GUI is closed
+    # raise SystemExit
 
 # Import mesh and physical tags into DOLFINx.
 
@@ -190,13 +195,13 @@ if cell_tags is None or facet_tags is None:
     raise RuntimeError("Failed to import Gmsh physical tags.")
 
 # ---------------------------------------------------------------------
-# Mixed function space: (vector displacement in 2D, scalar pressure)
+# Mixed function space: (vector displacement in 3D, scalar pressure)
 # ---------------------------------------------------------------------
 gdim = 3  # (x,y,z)
 
 cell_name = domain.topology.cell_name()
 
-# Displacement element: vector-valued Lagrange in 2D.
+# Displacement element: vector-valued Lagrange in 3D.
 element_u = basix.ufl.element(
     "Lagrange",
     cell_name,
@@ -241,32 +246,17 @@ u_z = u_sol[2]
 # ---------------------------------------------------------------------
 X = ufl.SpatialCoordinate(domain)
 
-x_ref = X[0]  # X
-y_ref = X[1]  # Y
-z_ref = X[2]  # Z
-
-# Current coordinates:
-
-x_curr = x_ref + u_x
-y_curr = y_ref + u_y
-z_curr = z_ref + u_z
-
 # Displacement gradient in 3D.
-
 gradu = ufl.grad(u_sol)
-
 F = ufl.variable(gradu + ufl.Identity(gdim))  # Deformation gradient
 
 # Full 3D determinant for incompressibility:
-
 J = ufl.det(F) 
 
 # Right Cauchy-Green tensor and invariants.
-
 C = F.T * F
 
 # eigenvalues calculation (3x3 symmetric matrix) for principal stretches
-
 eps, delta = 1e-12, 1e-9
 c1 = ufl.tr(C)
 c2 = 0.5 * (c1**2 - ufl.tr(C * C))
@@ -300,581 +290,117 @@ for ai, mi in zip(alpha, mu):
 # First Piola-Kirchhoff stress for Ogden model:
 # P = dW/dF 
 
-P_dev = ufl.diff(W_Ogden, F)
+P_const = ufl.diff(W_Ogden, F)
+P_incomp = -p_sol * J * F_inv_T
+
+B_rem = ufl.as_vector(Br)
+B_app = fem.Constant(domain, np.zeros(3, dtype=default_scalar_type))
+P_mag = -1/mu_0 * (ufl.outer(B_app, B_rem))  # Magnetic contribution
 
 # Measure (quadrature degree indicates the order of quadrature points per element for integration).
 dx_axis = ufl.Measure("dx", domain=domain, metadata={"quadrature_degree": 4})
 
 # ---------------------------------------------------------------------
-# Weak form: mechanical + pressure + incompressibility + internal pressure
+# Weak form: mechanical + pressure + incompressibility
 # ---------------------------------------------------------------------
 
 # Test function components.
-
-v_R = v_test[0]
-
-v_Y = v_test[1]
-
- 
-
- 
-
- 
+v_x = v_test[0]
+v_y = v_test[1]
+v_z = v_test[2]
 
 # Test function gradients.
+gradv_test = ufl.grad(v_test)
 
-gradu_test = ufl.grad(v_test)
-
-dvR_dR = gradu_test[0, 0]
-
-dvR_dY = gradu_test[0, 1]
-
-dvY_dR = gradu_test[1, 0]
-
-dvY_dY = gradu_test[1, 1]
-
- 
-
- 
-
- 
-
-# Mechanical virtual work density.
-
-P_dev_RR = P_dev[0, 0]
-
-P_dev_RY = P_dev[0, 2]
-
-P_dev_YR = P_dev[2, 0]
-
-P_dev_YY = P_dev[2, 2]
-
-P_dev_ThetaTheta = P_dev[1, 1]
-
- 
-
- 
-
- 
-
-residual_mech = (
-
-    P_dev_RR * dvR_dR
-
-    + P_dev_RY * dvR_dY
-
-    + P_dev_YR * dvY_dR
-
-    + P_dev_YY * dvY_dY
-
-    + P_dev_ThetaTheta * (v_R / R_ref)
-
-)
-
- 
-
- 
-
- 
-
-# Pressure contribution: -p J F^{-T} : grad(v)
-
-F_inv_T_RR = F_inv_T[0, 0]
-
-F_inv_T_RY = F_inv_T[0, 2]
-
-F_inv_T_YR = F_inv_T[2, 0]
-
-F_inv_T_YY = F_inv_T[2, 2]
-
-F_inv_T_ThetaTheta = F_inv_T[1, 1]
-
- 
-
- 
-
- 
-
-residual_pressure_vol = (
-
-    p_sol * J * (
-
-        F_inv_T_RR * dvR_dR
-
-        + F_inv_T_RY * dvR_dY
-
-        + F_inv_T_YR * dvY_dR
-
-        + F_inv_T_YY * dvY_dY
-
-        + F_inv_T_ThetaTheta * (v_R / R_ref)
-
-    )
-
-)
-
- 
-
- 
-
- 
+# Hyperelastic + incompressible + magnetoelastic contribution to the residual
+residual_mech = ufl.inner((P_const+P_incomp+P_mag), gradv_test)
 
 # Incompressibility constraint:
+residual_incomp = -(J - 1.0) * q_test
 
-residual_incomp = (J - 1.0) * q_test
+# Complete residual
 
- 
-
- 
-
- 
-
-# Internal pressure as a follower load on the inner cylindrical surface.
-
-p_internal = fem.Constant(domain, default_scalar_type(0.0))
-
- 
-
- 
-
- 
-
-N_inner = ufl.FacetNormal(domain)  # (N_R, N_Y) in 2D.
-
-N3 = ufl.as_vector([N_inner[0], 0.0, N_inner[1]])
-
-v3 = ufl.as_vector([v_R, 0.0, v_Y])
-
- 
-
- 
-
- 
-
-t_ref = p_internal * J * ufl.dot(F_inv_T, N3)
-
-residual_pressure_surf = ufl.dot(t_ref, v3)
-
- 
-
- 
-
- 
-
-# Complete residual with axisymmetric weight 2*pi*R.
-
-residual = (
-
-    (residual_mech + residual_pressure_vol + residual_incomp)
-
-    * (2.0 * np.pi * R_ref)
-
-    * dx_axis
-
-    + residual_pressure_surf * (2.0 * np.pi * R_ref) * ds_axis(INNER_EDGE_TAG)
-
-)
-
- 
-
- 
-
- 
+residual = (residual_mech + residual_incomp) * dx_axis
 
 # Jacobian.
-
-jacobian = ufl.derivative(residual, w, ufl.TrialFunction(W))
-
- 
-
- 
-
- 
-
- 
+tangent = ufl.derivative(residual, w, ufl.TrialFunction(W))
 
 # ---------------------------------------------------------------------
-
 # Boundary conditions
-
 # ---------------------------------------------------------------------
-
 facet_dim = domain.topology.dim - 1
 
- 
+fixed_facets = facet_tags.find(mesh_data.physical_groups["fixed_surface"].tag)
 
- 
+if comm.allreduce(len(fixed_facets), op=MPI.SUM) == 0:   
+    raise RuntimeError("Fixed surface not found in facet tags.")
 
- 
+W_u = W.sub(0)  # 3D displacement subspace: it has W original numeration, so it needs to be collapsed
+V_u, _ = W_u.collapse() # Creates a new space with consistent numbering of dofs
+v_u = fem.Function(V_u) # Creates the coefficients array on the new space and initialize it at 0
 
-bottom_facets = facet_tags.find(BOTTOM_EDGE_TAG)
-
-top_facets = facet_tags.find(TOP_EDGE_TAG)
-
- 
-
- 
-
- 
-
-if len(bottom_facets) == 0 or len(top_facets) == 0:
-
-    raise RuntimeError("Top or bottom edge not found in facet tags.")
-
- 
-
- 
-
- 
-
-W_u = W.sub(0)  # 2D displacement subspace
-
- 
-
- 
-
- 
-
-dofs_bottom = fem.locate_dofs_topological(
-
-    W_u.sub(1),
-
-    facet_dim,
-
-    bottom_facets,
-
-)
-
- 
-
- 
-
- 
-
-dofs_top = fem.locate_dofs_topological(
-
-    W_u.sub(1),
-
-    facet_dim,
-
-    top_facets,
-
-)
-
- 
-
- 
-
- 
-
-u_y_zero = fem.Constant(domain, default_scalar_type(0.0))
-
-u_y_top = fem.Constant(domain, default_scalar_type(0.0))
-
- 
-
- 
-
- 
-
-bc_bottom = fem.dirichletbc(
-
-    u_y_zero,
-
-    dofs_bottom,
-
-    W.sub(0).sub(1),
-
-)
-
- 
-
- 
-
- 
-
-bc_top = fem.dirichletbc(
-
-    u_y_top,
-
-    dofs_top,
-
-    W.sub(0).sub(1),
-
-)
-
- 
-
- 
-
- 
-
-bcs = [bc_bottom, bc_top]
-
- 
-
- 
-
- 
-
- 
-
+dofs_bottom = fem.locate_dofs_topological((W_u, V_u), facet_dim, fixed_facets) # Creates two arrays with shape [dofs, 1] connecting the dofs of the original subspace with the new collapsed subspace, restricted to the fixed facets
+bc_bottom = fem.dirichletbc(v_u,dofs_bottom, W_u)  # Assigns the value of v_u (default 0) to the dofs of the original subspace corresponding to the fixed facets
+bcs = [bc_bottom]
 # ---------------------------------------------------------------------
-
 # PETSc SNES options
-
 # ---------------------------------------------------------------------
 
 petsc_options = {
-
     "snes_type": "newtonls",
-
     "snes_linesearch_type": "bt",
-
     "snes_rtol": 1.0e-8,
-
     "snes_atol": 1.0e-9,
-
     "snes_stol": 1.0e-10,
-
     "snes_max_it": 40,
-
     "snes_error_if_not_converged": True,
-
- 
-
- 
-
- 
-
     "ksp_type": "preonly",
-
     "pc_type": "lu",
-
- 
-
- 
-
- 
-
     # Remove if PETSc has no MUMPS.
-
     "pc_factor_mat_solver_type": "mumps",
-
 }
 
- 
-
- 
-
- 
-
 problem = NonlinearProblem(
-
     residual,
-
     w,
-
     bcs=bcs,
-
-    J=jacobian,
-
-    petsc_options_prefix="tube_axis_Gent_",
-
+    J=tangent,
+    petsc_options_prefix="shell_",
     petsc_options=petsc_options,
-
 )
 
- 
-
- 
-
- 
-
- 
-
 # ---------------------------------------------------------------------
-
 # Post-processing helpers
-
 # ---------------------------------------------------------------------
 
-def mean_inner_radius_axis():
-
-    """
-
-    Approximate mean current inner radius on the inner cylindrical surface.
-
-    """
-
-    r_curr_edge = r_curr
-
- 
-
- 
-
- 
-
-    local_integral_r = fem.assemble_scalar(
-
-        fem.form(r_curr_edge * (2.0 * np.pi * R_ref) * ds_axis(INNER_EDGE_TAG))
-
-    )
-
-    local_area = fem.assemble_scalar(
-
-        fem.form(1.0 * (2.0 * np.pi * R_ref) * ds_axis(INNER_EDGE_TAG))
-
-    )
-
- 
-
- 
-
- 
-
-    integral_r = comm.allreduce(local_integral_r, op=MPI.SUM)
-
-    area = comm.allreduce(local_area, op=MPI.SUM)
-
- 
-
- 
-
- 
-
-    return integral_r / area
-
- 
-
- 
-
- 
-
- 
-
-def mean_jacobian_axis():
-
-    """
-
-    Approximate mean J on the inner cylindrical surface.
-
-    """
-
-    local_integral_J = fem.assemble_scalar(
-
-        fem.form(J * (2.0 * np.pi * R_ref) * ds_axis(INNER_EDGE_TAG))
-
-    )
-
-    local_area = fem.assemble_scalar(
-
-        fem.form(1.0 * (2.0 * np.pi * R_ref) * ds_axis(INNER_EDGE_TAG))
-
-    )
-
- 
-
- 
-
- 
-
-    integral_J = comm.allreduce(local_integral_J, op=MPI.SUM)
-
-    area = comm.allreduce(local_area, op=MPI.SUM)
-
- 
-
- 
-
- 
-
-    return integral_J / area
-
- 
-
- 
-
- 
-
- 
-
+# ---------------------------------------------------------------------
+# Ogden energy density and W/lambda^2
 # ---------------------------------------------------------------------
 
-# Gent energy density and W/lambda^2
-
-# ---------------------------------------------------------------------
-
-def gent_W(lambda_theta, lambda_z, mu_val, Jm_val):
+def Ogden_W(lambda_1, lambda_2, lambda_3, mu, alpha):
 
     """
-
-    Incompressible Gent strain energy density for combined
-
+    Incompressible Ogden strain energy density for combined
     extension and inflation.
-
-    
-
     Parameters:
-
-        lambda_theta: circumferential stretch = r/R
-
-        lambda_z: axial stretch (prescribed)
-
-        mu_val: shear modulus
-
-        Jm_val: limiting chain extensibility parameter
-
-    
-
+        lambda_1: first principal stretch
+        lambda_2: second principal stretch
+        lambda_3: third principal stretch
+        mu: shear modulus
+        alpha: Ogden material parameter
     Returns:
-
         W: strain energy density
-
-    
-
-    Principal stretches:
-
-        lambda_r = 1/(lambda_theta * lambda_z)  [from incompressibility]
-
-        lambda_theta = r/R
-
-        lambda_z = prescribed axial stretch
-
     """
+    W_Ogden = 0
 
-    # Radial stretch from incompressibility
-
-    lambda_r = 1.0 / (lambda_theta * lambda_z)
-
+    for ai, mi in zip(alpha, mu):
+        W_Ogden += (mi / ai) * (lambda_1**ai + lambda_2**ai + lambda_3**ai - 3)
     
-
-    # First invariant in terms of principal stretches
-
-    I1_gent = lambda_r**2 + lambda_theta**2 + lambda_z**2
-
-    
-
-    # Gent strain energy density
-
-    # W = -mu * Jm / 2 * ln(1 - (I1 - 3) / Jm)
-
-    return -mu_val * Jm_val / 2.0 * np.log(1.0 - (I1_gent - 3.0) / Jm_val)
-
- 
-
- 
-
- 
-
- 
+    return W_Ogden
 
 # ---------------------------------------------------------------------
-
 # Output function spaces and XDMF file
-
 # ---------------------------------------------------------------------
-
 element_u_out = basix.ufl.element(
 
     "Lagrange",
@@ -993,161 +519,6 @@ E_vec_6 = ufl.as_vector([E_RR, E_ThetaTheta, E_YY, E_RY, E_RTheta, E_ThetaY])
 
 E_expr_6 = fem.Expression(E_vec_6, W_E6.element.interpolation_points)
 
- 
-
- 
-
- 
-
- 
-
-# ---------------------------------------------------------------------
-
-# Second Piola-Kirchhoff stress (deviatoric part) - full 3D
-
-# Store as 6-component vector: (S_RR, S_ThetaTheta, S_YY, S_RY, S_RTheta, S_ThetaY)
-
-# For Gent model: S_dev = dW/dE = 2 * dW/dC
-
-# S = 2 * dW/dC = 2 * (dW/dI1) * (dI1/dC) = 2 * (dW/dI1) * I
-
-# dW/dI1 = mu / (2 * (1 - (I1-3)/Jm))
-
-# S_dev = mu / (1 - (I1-3)/Jm) * I
-
-# ---------------------------------------------------------------------
-
-element_S6 = basix.ufl.element(
-
-    "Lagrange",
-
-    cell_name,
-
-    1,
-
-    shape=(6,),
-
-)
-
-W_S6 = fem.functionspace(domain, element_S6)
-
-S_out = fem.Function(W_S6, name="second_piola_kirchhoff_stress_3D")
-
- 
-
- 
-
- 
-
-# S_dev for Gent model
-
-S_dev = mu / denom_Gent * I3
-
- 
-
- 
-
- 
-
-S_RR = S_dev[0, 0]
-
-S_ThetaTheta = S_dev[1, 1]  # Tangential/hoop stress
-
-S_YY = S_dev[2, 2]          # Axial stress
-
-S_RY = S_dev[0, 2]
-
-S_RTheta = S_dev[0, 1]  # = 0 for axisymmetry
-
-S_ThetaY = S_dev[1, 2]  # = 0 for axisymmetry
-
- 
-
- 
-
- 
-
-S_vec_6 = ufl.as_vector([S_RR, S_ThetaTheta, S_YY, S_RY, S_RTheta, S_ThetaY])
-
-S_expr_6 = fem.Expression(S_vec_6, W_S6.element.interpolation_points)
-
- 
-
- 
-
- 
-
- 
-
-# ---------------------------------------------------------------------
-
-# Biot stress tensor (deviatoric part) - full 3D
-
-# Store as 6-component vector: (T_RR, T_ThetaTheta, T_YY, T_RY, T_RTheta, T_ThetaY)
-
-# ---------------------------------------------------------------------
-
-element_TBiot6 = basix.ufl.element(
-
-    "Lagrange",
-
-    cell_name,
-
-    1,
-
-    shape=(6,),
-
-)
-
-W_TBiot6 = fem.functionspace(domain, element_TBiot6)
-
-T_Biot_out = fem.Function(W_TBiot6, name="biot_stress_3D")
-
- 
-
- 
-
- 
-
-# T_Biot_dev = F^{-T} * P_dev
-
-T_Biot_dev = F_inv_T * P_dev
-
- 
-
- 
-
- 
-
-T_RR = T_Biot_dev[0, 0]
-
-T_ThetaTheta = T_Biot_dev[1, 1]  # Tangential/hoop Biot stress
-
-T_YY = T_Biot_dev[2, 2]          # Axial Biot stress
-
-T_RY = T_Biot_dev[0, 2]
-
-T_RTheta = T_Biot_dev[0, 1]  # = 0 for axisymmetry
-
-T_ThetaY = T_Biot_dev[1, 2]  # = 0 for axisymmetry
-
- 
-
- 
-
- 
-
-T_vec_6 = ufl.as_vector([T_RR, T_ThetaTheta, T_YY, T_RY, T_RTheta, T_ThetaY])
-
-T_expr_6 = fem.Expression(T_vec_6, W_TBiot6.element.interpolation_points)
-
- 
-
- 
-
- 
-
- 
 
 # ---------------------------------------------------------------------
 
