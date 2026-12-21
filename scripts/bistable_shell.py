@@ -435,337 +435,94 @@ xdmf_file = io.XDMFFile(comm, solution_xdmf, "w")
 xdmf_file.write_mesh(domain)
 
 # ---------------------------------------------------------------------
-# Combined extension and inflation loading
+# Magnetic loading
 # ---------------------------------------------------------------------
 
-lambda_z_values = np.linspace(1.0, lambda_z_final, num_load_steps)
-
-p_values = np.linspace(0.0, p_final, num_load_steps)
-
- 
-
- 
-
- 
+load_factors = np.linspace(0.0, 1.0, num_load_steps + 1)[1:]
 
 history = []
 
- 
-
- 
-
- 
-
 # Initial state: undeformed.
-
 w.x.array[:] = 0.0
-
 w_prev.x.array[:] = 0.0
-
- 
-
- 
-
- 
-
 w_sol_u, w_sol_p = w.split()
-
- 
-
- 
-
- 
 
 for step in range(1, num_load_steps + 1):
 
-    lambda_z = lambda_z_values[step - 1]
-
-    p_val = p_values[step - 1]
-
- 
-
- 
-
- 
-
-    # Prescribed axial displacement at the top: u_Y = (lambda_z - 1)*L
-
-    u_y_top.value = default_scalar_type((lambda_z - 1.0) * L)
-
- 
-
- 
-
- 
-
-    # Internal pressure.
-
-    p_internal.value = default_scalar_type(p_val)
-
- 
-
- 
-
- 
+    s_load = load_factors[step - 1]
+    B_app.value[:] = s_load * np.asarray(Ba)
+    Ba_value = s_load * np.linalg.norm(Ba) 
 
     # Use previous converged state as initial guess.
-
     w.x.array[:] = w_prev.x.array[:]
 
- 
-
- 
-
- 
-
     problem.solve()
-
     w.x.scatter_forward()
 
- 
-
- 
-
- 
-
     reason = problem.solver.getConvergedReason()
-
     iters = problem.solver.getIterationNumber()
 
- 
-
- 
-
- 
-
     if reason <= 0:
-
         raise RuntimeError(
-
             f"SNES failed at step {step}; "
-
-            f"lambda_z = {lambda_z:.4f}, p = {p_val:.6e}; "
-
+            f"B_app = {Ba_value:.4f} "
             f"reason = {reason}."
-
         )
 
- 
-
- 
-
- 
-
     # Update previous state.
-
     w_prev.x.array[:] = w.x.array[:]
 
- 
-
- 
-
- 
-
     # Write displacement and pressure to XDMF.
-
     u_out.interpolate(w_sol_u)
-
     p_out.interpolate(w_sol_p)
-
     u_out.x.scatter_forward()
-
     p_out.x.scatter_forward()
 
- 
-
- 
-
- 
-
     # Use a floating-point time parameter (e.g. lambda_z).
-
     t_val = float(step)
 
- 
-
- 
-
- 
-
     xdmf_file.write_function(u_out, t_val)
-
     xdmf_file.write_function(p_out, t_val)
-
- 
-
- 
-
- 
 
     # Compute and write full 3D Green-Lagrange strain field.
 
-    E_out.interpolate(E_expr_6)
-
+    E_out.interpolate(E_expr)
     E_out.x.scatter_forward()
-
     xdmf_file.write_function(E_out, t_val)
-
- 
-
- 
-
- 
-
-    # Compute and write full 3D Second Piola-Kirchhoff stress.
-
-    S_out.interpolate(S_expr_6)
-
-    S_out.x.scatter_forward()
-
-    xdmf_file.write_function(S_out, t_val)
-
- 
-
- 
-
- 
-
-    # Compute and write full 3D Biot stress.
-
-    T_Biot_out.interpolate(T_expr_6)
-
-    T_Biot_out.x.scatter_forward()
-
-    xdmf_file.write_function(T_Biot_out, t_val)
-
- 
-
- 
-
- 
 
     # Compute and write full 3D Cauchy stress.
 
-    sigma_out.interpolate(sigma_expr_6)
-
+    sigma_out.interpolate(sigma_expr)
     sigma_out.x.scatter_forward()
-
     xdmf_file.write_function(sigma_out, t_val)
-
- 
-
- 
-
- 
 
     # Compute and write strain energy density.
 
-    psi_out.interpolate(psi_expr)
-
-    psi_out.x.scatter_forward()
-
-    xdmf_file.write_function(psi_out, t_val)
-
- 
-
- 
-
- 
-
-    # Compute and write full 3D right stretch tensor.
-
-    U_out.interpolate(U_expr_6)
-
-    U_out.x.scatter_forward()
-
-    xdmf_file.write_function(U_out, t_val)
-
- 
-
- 
-
- 
+    phi_out.interpolate(phi_expr)
+    phi_out.x.scatter_forward()
+    xdmf_file.write_function(phi_out, t_val)
 
     # Compute and write principal stretches (approximate).
 
     lambda_out.interpolate(lambda_expr)
-
     lambda_out.x.scatter_forward()
-
     xdmf_file.write_function(lambda_out, t_val)
-
- 
-
- 
-
- 
-
-    # Post-process.
-
-    r_inner_mean = mean_inner_radius_axis()
-
-    J_mean = mean_jacobian_axis()
-
- 
-
- 
-
- 
+    
 
     if comm.rank == 0:
 
         history.append(
-
             (
-
-                float(lambda_z),
-
-                float(p_val),
-
-                float(r_inner_mean),
-
-                float(J_mean),
-
+                float(Ba_value),
                 int(iters),
-
             )
-
         )
-
- 
-
- 
-
- 
 
         print(
-
             f"Step {step:3d}/{num_load_steps}: "
-
-            f"lambda_z = {lambda_z:.4f}, "
-
-            f"p = {p_val:10.3e}, "
-
-            f"<r_inner> = {r_inner_mean:10.5f}, "
-
-            f"<J>_inner = {J_mean:10.5f}, "
-
+            f"B_applied = {Ba_value:.4f}, "
             f"SNES iters = {iters}"
-
         )
 
- 
-
- 
-
- 
-
 # Close XDMF file.
-
 xdmf_file.close()
-
- 
-
- 
-
- 
