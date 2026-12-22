@@ -170,7 +170,7 @@ def report(rows, a, path):
               md_table(sorted(unique, key=lambda r: -r["umax_over_H"])[:10], cols)]
     L += ["", "![apex motion](report.png)", "", "## How to read the columns", "",
           "- `Ba`, `Br`: final field strengths [T]. `Ba_reached`: last field that converged [T].",
-          "- `status`: *completed* = all steps solved; *stopped* = the solver did not converge, usually because the "
+          "- `status`: *completed* = all steps solved, which does not prove the shape is stable: without damping the solver can follow an unstable shape past the snap; *stopped* = the solver did not converge, usually because the "
           "shell became unstable; *step_too_big* = it stopped at a field that another run of the same shell passed. "
           "The values are then those of the last solved step.",
           "- `apex_over_H`: vertical motion of the dome top / H (0 = original, -1 = flat, -2 = mirrored).",

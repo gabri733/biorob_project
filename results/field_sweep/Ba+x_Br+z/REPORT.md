@@ -34,7 +34,7 @@
 ## How to read the columns
 
 - `Ba`, `Br`: final field strengths [T]. `Ba_reached`: last field that converged [T].
-- `status`: *completed* = all steps solved; *stopped* = the solver did not converge, usually because the shell became unstable; *step_too_big* = it stopped at a field that another run of the same shell passed. The values are then those of the last solved step.
+- `status`: *completed* = all steps solved, which does not prove the shape is stable: without damping the solver can follow an unstable shape past the snap; *stopped* = the solver did not converge, usually because the shell became unstable; *step_too_big* = it stopped at a field that another run of the same shell passed. The values are then those of the last solved step.
 - `apex_over_H`: vertical motion of the dome top / H (0 = original, -1 = flat, -2 = mirrored).
 - `umax_over_H`: largest displacement anywhere / H. Much larger than |apex_over_H| = the shell tilts.
 - `max_stretch`, `max_von_mises_kPa`: largest value over all steps (element averages on a coarse mesh).
