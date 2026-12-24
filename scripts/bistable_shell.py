@@ -60,12 +60,29 @@ import basix.ufl
 from dolfinx import default_scalar_type, fem, io, mesh
 from dolfinx.fem.petsc import NonlinearProblem
 from dolfinx.io import gmsh as gmshio
-import argparse, json, ast
+import argparse, csv, json, ast
 from pathlib import Path
 
 # ---------------------------------------------------------------------
 # Input parameters
 # ---------------------------------------------------------------------
+
+def load_materials(path):
+    """Read mat_prop.csv: {1: {"name", "mu", "alpha", "Mr"}, 2: ...}, numbered by row order (header excluded)."""
+    materials = {}
+    with open(path, newline="") as f:
+        for i, row in enumerate(csv.DictReader(f), 1):
+            # the number of Ogden terms depends on the material: unused ones are empty in the csv
+            terms = [n for n in range(1, 7) if row[f"mu{n}_Pa"]]
+            materials[i] = {
+                "name": row["material"],
+                "mu": [float(row[f"mu{n}_Pa"]) for n in terms],
+                "alpha": [float(row[f"alpha{n}"]) for n in terms],
+                "Mr": float(row["Mr_A_per_m"]),
+            }
+    return materials
+
+MATERIALS = load_materials(Path(__file__).with_name("mat_prop.csv"))
 
 def float_list(s):
     """'[1.35e4, -3.41e4, 192]' -> [13500.0, -34100.0, 192.0]"""
@@ -83,11 +100,16 @@ def parse_args():
     g.add_argument("--S", type=float, default=1.0, help="flange width")
     g.add_argument("--H", type=float, default=0.5, help="dome height")
     g.add_argument("--t", type=float, default=0.25, help="thickness")
-    g.add_argument("--alpha", type=float_list, default=[2.08, 1.50, -6.89, 14.7, 3.37], help="Ogden parameters alpha_i (list)")
-    g.add_argument("--mu", type=float_list, default=[1.35e4, 1.93e-2, -3.41e4, 1.2e-3, 1.92e2], help="Ogden parameters mu_i (list)")
+    g.add_argument("--material-config", type=int, default=1, choices=MATERIALS,
+                   help="material from mat_prop.csv: "
+                        + ", ".join(f"{i} = {m['name']}" for i, m in MATERIALS.items()).replace("%", "%%"))
     g.add_argument("--geo-order", type=int, default=2, help="ordine degli elementi per la geometria")
     g.add_argument("--Ba", type=float_list, default=[0.0,0.0,0.0], help="Applied Constant Magnetic Field (Ba_x, Ba_y, Ba_z) in Tesla")
-    g.add_argument("--Br", type=float_list, default=[0.0,0.0,0.0], help="Residual Magnetization (Br_x, Br_y, Br_z) in Tesla")
+    g.add_argument("--Br", type=float_list, default=[0.0,0.0,0.0], help="Direction of the residual magnetization: components in the chosen --basis. "
+                        "Only the direction counts: the intensity is mu_0*Mr of the material ([0,0,0] = not magnetized)")
+    g.add_argument("--basis", choices=["cartesian", "cylindrical", "shell"], default="cartesian",
+                   help="basis of the --Br components: cartesian (x, y, z), cylindrical (r, theta, z), "
+                        "shell (meridian tangent, theta, normal)")
     m = p.add_argument_group("mesh e carico")
     m.add_argument("--mesh-size", type=float, default=0.2, help="dimensione elementi nel piano")
     m.add_argument("--n-layers", type=int, default=4, help="elementi nello spessore")
@@ -100,22 +122,33 @@ def parse_args():
 
 args = parse_args()
 # Model Params
-Re, S, H, t, alpha, mu, geo_order, Ba, Br = args.Re, args.S, args.H, args.t, args.alpha, args.mu, args.geo_order, args.Ba, args.Br
+Re, S, H, t, geo_order, Ba = args.Re, args.S, args.H, args.t, args.geo_order, args.Ba
+# Ogden parameters of the chosen material
+material = MATERIALS[args.material_config]
+alpha, mu = material["alpha"], material["mu"]
 # Mesh and Solver Params
 mesh_size, n_layers  = args.mesh_size, args.n_layers
 num_load_steps, degree_u, degree_p = args.steps, args.u_order, args.p_order
 
 mu_0 = 4*np.pi*1e-7  # vacuum permeability
 
+# Residual magnetization in Tesla: intensity from the material, direction from --Br
+if len(args.Br) != 3:
+    raise SystemExit(f"--Br must have 3 components, got {args.Br}")
+Br_norm = float(np.linalg.norm(args.Br))  # plain float: numpy scalars break the UFL products
+Br = [mu_0 * material["Mr"] * b / Br_norm if Br_norm > 0 else 0.0 for b in args.Br]
+
 comm = MPI.COMM_WORLD
 model_rank = 0
 
 if args.out is None:
-    args.out = Path(f"results/Re{Re:g}_S{S:g}_H{H:g}_t{t:g}_h{mesh_size:g}_n{n_layers}")
+    args.out = Path(f"results/Re{Re:g}_S{S:g}_H{H:g}_t{t:g}_h{mesh_size:g}_n{n_layers}_mat{args.material_config}")
 if comm.rank == 0:
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "params.json").write_text(json.dumps(
-        {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))
+    params = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    params["material"] = material  # name, mu, alpha and Mr actually used
+    params["Br_tesla"] = Br  # components in the chosen basis
+    (args.out / "params.json").write_text(json.dumps(params, indent=2))
 comm.barrier()
 
 solution_xdmf = str(args.out / "Shell_Ogden.xdmf")
@@ -286,7 +319,32 @@ for ai, mi in zip(alpha, mu):
 P_const = ufl.diff(W_Ogden, F)
 P_incomp = -p_sol * J * F_inv_T
 
-B_rem = ufl.as_vector(Br)
+def remanent_field(X, Br, basis, Re, H, eps):
+    """Br in the reference configuration, in cartesian components."""
+    if basis == "cartesian":
+        return ufl.as_vector(Br)
+
+    x, y = X[0], X[1]
+    r = ufl.sqrt(x**2 + y**2 + eps**2)  # regularized on the axis
+    e_r = ufl.as_vector([x/r, y/r, 0.0])
+    e_t = ufl.as_vector([-y/r, x/r, 0.0])
+    e_z = ufl.as_vector([0.0, 0.0, 1.0])
+
+    if basis == "cylindrical":
+        e1, e3 = e_r, e_z
+    elif basis == "shell":
+        # slope of the lower profile z1(r); zero on the flange
+        s = ufl.min_value(r/Re, 1.0)
+        dz = 6*H/Re * (s**2 - s)
+        n = ufl.sqrt(1 + dz**2)
+        e1 = (e_r + dz*e_z)/n  # meridian tangent
+        e3 = (e_z - dz*e_r)/n  # normal
+    else:
+        raise ValueError(f"unknown basis: {basis}")
+
+    return Br[0]*e1 + Br[1]*e_t + Br[2]*e3
+
+B_rem = remanent_field(X, Br, args.basis, Re, H, eps=1e-3*Re)
 B_app = fem.Constant(domain, np.zeros(3, dtype=default_scalar_type))
 P_mag = -1/mu_0 * (ufl.outer(B_app, B_rem))  # Magnetic contribution
 
